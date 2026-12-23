@@ -6,6 +6,7 @@ BackgroundCompiler safety verification.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -66,6 +67,82 @@ class TestConnectionManagerLocalBroadcast:
 
         ws1.send_text.assert_not_awaited()
         ws2.send_text.assert_not_awaited()
+
+    async def test_local_broadcast_survives_disconnect_during_send(self) -> None:
+        mgr = ConnectionManager()
+        disconnecting = MagicMock()
+        disconnecting.accept = AsyncMock()
+        remaining = MagicMock()
+        remaining.accept = AsyncMock()
+        remaining.send_text = AsyncMock()
+
+        async def disconnect_during_send(_message: str) -> None:
+            mgr.disconnect(disconnecting)
+
+        disconnecting.send_text = AsyncMock(side_effect=disconnect_during_send)
+        await mgr.connect(disconnecting, user_id="u1")
+        await mgr.connect(remaining, user_id="u1")
+
+        with patch.object(ws_mod, "_get_redis", return_value=None):
+            await mgr.broadcast({"event": "test"}, user_id="u1")
+
+        remaining.send_text.assert_awaited_once()
+        assert disconnecting not in mgr.active
+
+
+class TestRedisSubscriberRecovery:
+    """A transient subscription failure cannot permanently stop delivery."""
+
+    async def test_reconnects_after_subscription_failure(self) -> None:
+        first_redis = MagicMock()
+        second_redis = MagicMock()
+        first_pubsub = MagicMock()
+        second_pubsub = MagicMock()
+        for client, pubsub in ((first_redis, first_pubsub), (second_redis, second_pubsub)):
+            client.__aenter__.return_value = client
+            client.pubsub.return_value = pubsub
+            pubsub.__aenter__.return_value = pubsub
+        first_pubsub.subscribe = AsyncMock(side_effect=ws_mod.RedisError("transient"))
+        second_pubsub.subscribe = AsyncMock()
+
+        delivered = asyncio.Event()
+
+        async def listen():
+            yield {
+                "type": "message",
+                "data": json.dumps({"event": {"event": "recovered"}, "user_id": "u1"}),
+            }
+            await asyncio.Event().wait()
+
+        async def mark_delivered(_event: dict, user_id: str) -> None:
+            assert user_id == "u1"
+            delivered.set()
+
+        second_pubsub.listen.side_effect = listen
+        broadcast = AsyncMock(side_effect=mark_delivered)
+        with (
+            patch.object(ws_mod, "_subscriber_task", None),
+            patch.object(ws_mod, "_redis_publish_pool", None),
+            patch.object(ws_mod, "_SUBSCRIBER_RETRY_SECONDS", 0, create=True),
+            patch.object(ws_mod, "get_settings", return_value=SimpleNamespace(redis_url="redis://localhost")),
+            patch.object(ws_mod.Redis, "from_url", side_effect=[first_redis, second_redis]) as from_url,
+            patch.object(ws_mod.manager, "_local_broadcast", broadcast),
+        ):
+            try:
+                await ws_mod._start_redis_subscriber()
+                task = ws_mod._subscriber_task
+                await ws_mod._start_redis_subscriber()
+                assert ws_mod._subscriber_task is task
+                await asyncio.wait_for(delivered.wait(), timeout=1)
+                assert from_url.call_count == 2
+                broadcast.assert_awaited_once_with({"event": "recovered"}, user_id="u1")
+            finally:
+                await ws_mod.stop_redis_subscriber()
+
+        first_pubsub.__aexit__.assert_awaited_once()
+        first_redis.__aexit__.assert_awaited_once()
+        second_pubsub.__aexit__.assert_awaited_once()
+        second_redis.__aexit__.assert_awaited_once()
 
 
 class TestBroadcastWithRedis:

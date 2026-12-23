@@ -39,6 +39,7 @@ _NO_USER: str = "__no_user__"
 
 # Redis Pub/Sub channel name for cross-replica WebSocket broadcasts.
 _REDIS_WS_CHANNEL: str = "wikimind:ws:broadcast"
+_SUBSCRIBER_RETRY_SECONDS = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -98,40 +99,39 @@ async def _start_redis_subscriber() -> None:
     one subscriber is started per process.
     """
     global _subscriber_task
-    if _subscriber_task is not None:
+    if _subscriber_task is not None and not _subscriber_task.done():
         return
 
     redis_url = get_settings().redis_url
     if not redis_url:
         return
 
-    try:
-        subscriber_redis = Redis.from_url(redis_url, decode_responses=True)
-    except (RedisError, OSError):
-        log.debug("Redis unavailable — skipping WebSocket subscriber")
-        return
-
     async def _listen() -> None:
-        """Subscribe to the Redis channel and relay events to local clients."""
-        pubsub = subscriber_redis.pubsub()
-        try:
-            await pubsub.subscribe(_REDIS_WS_CHANNEL)
-            log.info("WebSocket Redis subscriber started", channel=_REDIS_WS_CHANNEL)
-            async for raw_message in pubsub.listen():
-                if raw_message["type"] != "message":
-                    continue
-                try:
-                    payload = json.loads(raw_message["data"])
-                    event = payload["event"]
-                    uid = payload["user_id"]
-                    await manager._local_broadcast(event, user_id=uid)
-                except (json.JSONDecodeError, KeyError, TypeError):
-                    log.debug("Ignoring malformed Redis WS message")
-        except asyncio.CancelledError:
-            await pubsub.unsubscribe(_REDIS_WS_CHANNEL)
-            await subscriber_redis.aclose()
-        except (RedisError, OSError):
-            log.warning("Redis WebSocket subscriber error", exc_info=True)
+        """Relay Redis events, reconnecting after transient failures."""
+        while True:
+            try:
+                async with (
+                    Redis.from_url(redis_url, decode_responses=True) as subscriber_redis,
+                    subscriber_redis.pubsub() as pubsub,
+                ):
+                    await pubsub.subscribe(_REDIS_WS_CHANNEL)
+                    log.info("WebSocket Redis subscriber started", channel=_REDIS_WS_CHANNEL)
+                    async for raw_message in pubsub.listen():
+                        if raw_message["type"] != "message":
+                            continue
+                        try:
+                            payload = json.loads(raw_message["data"])
+                            event = payload["event"]
+                            uid = payload["user_id"]
+                            await manager._local_broadcast(event, user_id=uid)
+                        except (json.JSONDecodeError, KeyError, TypeError):
+                            log.debug("Ignoring malformed Redis WS message")
+            except (RedisError, OSError):
+                log.warning("Redis WebSocket subscriber error; reconnecting", exc_info=True)
+
+            # Avoid a busy reconnect loop when Redis remains unavailable.
+            # Cancellation propagates through the contexts and retry sleep.
+            await asyncio.sleep(_SUBSCRIBER_RETRY_SECONDS)
 
     _subscriber_task = asyncio.create_task(_listen())
 
@@ -207,7 +207,8 @@ class ConnectionManager:
         in multi-replica mode. Never call this from application code — use
         :meth:`broadcast` instead.
         """
-        targets = self._connections.get(user_id, set())
+        # Sending awaits network I/O, during which connections can change.
+        targets = tuple(self._connections.get(user_id, set()))
 
         if not targets:
             return
