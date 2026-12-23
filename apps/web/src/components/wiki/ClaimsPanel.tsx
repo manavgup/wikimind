@@ -1,13 +1,12 @@
-import { useCallback, useRef, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { getArticleClaims, type ClaimConfidenceItem } from "../../api/wiki";
-import { getSourceSpans } from "../../api/sources";
+import { getArticleCitations, getArticleClaims, type ClaimConfidenceItem } from "../../api/wiki";
 import type { ArticleSourceRef, SourceSpanResponse } from "../../types/api";
 import { Badge, type BadgeTone } from "../shared/Badge";
 import { Spinner } from "../shared/Spinner";
 import { CitationPopover } from "./CitationPopover";
 import type { CitationTarget } from "./CitationContext";
-import { formatLocator } from "./citationUtils";
+import { formatLocator, indexClaimSpans } from "./citationUtils";
 
 interface ClaimsPanelProps {
   articleId: string;
@@ -48,69 +47,57 @@ function levelLabel(level: string): string {
 function ClaimCard({
   claim,
   sources,
+  spans,
+  citationsLoading,
+  citationsUnavailable,
 }: {
   claim: ClaimConfidenceItem;
   sources?: ArticleSourceRef[];
+  spans: SourceSpanResponse[];
+  citationsLoading: boolean;
+  citationsUnavailable: boolean;
 }) {
   const pct = Math.round(claim.confidence_score * 100);
-  const [popoverCitation, setPopoverCitation] = useState<CitationTarget | null>(
-    null,
-  );
+  const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
   const [popoverRect, setPopoverRect] = useState<DOMRect | null>(null);
-  const [loadingSpans, setLoadingSpans] = useState(false);
-  const markerRef = useRef<HTMLButtonElement>(null);
-
-  const handleCitationClick = useCallback(async () => {
-    if (claim.source_ids.length === 0) return;
-    if (popoverCitation) {
-      setPopoverCitation(null);
-      return;
-    }
-
-    setLoadingSpans(true);
-    try {
-      // Fetch spans for the first source
-      const sourceId = claim.source_ids[0];
-      const spans: SourceSpanResponse[] = await getSourceSpans(sourceId);
-      const source = sources?.find((s) => s.id === sourceId);
-
-      if (spans.length > 0) {
-        const span = spans[0];
-        const citation: CitationTarget = {
-          sourceId,
-          spanText: span.text,
-          sourceName: source?.title ?? null,
-          locatorInfo: formatLocator(span),
-        };
-        setPopoverCitation(citation);
-        if (markerRef.current) {
-          setPopoverRect(markerRef.current.getBoundingClientRect());
-        }
+  const selected = spans.find((span) => span.id === selectedSpanId);
+  const popoverCitation: CitationTarget | null = selected
+    ? {
+        sourceId: selected.source_id,
+        spanText: selected.text,
+        sourceName: sources?.find((source) => source.id === selected.source_id)?.title ?? null,
+        locatorInfo: formatLocator(selected),
       }
-    } catch (err) {
-      console.error("Failed to fetch source spans:", err);
-    } finally {
-      setLoadingSpans(false);
-    }
-  }, [claim.source_ids, popoverCitation, sources]);
+    : null;
 
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-4">
       <div className="flex items-start gap-1">
         <p className="flex-1 text-sm text-slate-800">{claim.text}</p>
-        {claim.source_ids.length > 0 && (
-          <button
-            ref={markerRef}
-            onClick={handleCitationClick}
-            className="mt-0.5 shrink-0 text-xs font-semibold text-brand-600 hover:text-brand-800"
-            title="View source citation"
-          >
-            {loadingSpans ? (
-              <Spinner size={12} />
-            ) : (
-              <span className="cursor-pointer">[{claim.source_ids.length}]</span>
-            )}
-          </button>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
+        {citationsLoading ? (
+          <span className="text-slate-500">Loading citations...</span>
+        ) : citationsUnavailable ? (
+          <span className="text-slate-500">Citations unavailable</span>
+        ) : spans.length === 0 ? (
+          <span className="text-slate-500">No current anchored citation</span>
+        ) : (
+          spans.map((span, index) => (
+            <button
+              key={span.id}
+              type="button"
+              className="font-semibold text-brand-600 hover:text-brand-800"
+              aria-label={`View claim citation ${index + 1}`}
+              title={formatLocator(span) || "View anchored passage"}
+              onClick={(event) => {
+                setSelectedSpanId(span.id === selectedSpanId ? null : span.id);
+                setPopoverRect(event.currentTarget.getBoundingClientRect());
+              }}
+            >
+              [{index + 1}]
+            </button>
+          ))
         )}
       </div>
       <div className="mt-3 flex items-center gap-3">
@@ -141,7 +128,7 @@ function ClaimCard({
       {popoverCitation && (
         <CitationPopover
           citation={popoverCitation}
-          onClose={() => setPopoverCitation(null)}
+          onClose={() => setSelectedSpanId(null)}
           anchorRect={popoverRect}
         />
       )}
@@ -158,6 +145,16 @@ export function ClaimsPanel({ articleId, sources }: ClaimsPanelProps) {
     enabled: open,
     staleTime: 60_000,
   });
+
+  const citations = useQuery({
+    queryKey: ["article-citations", articleId],
+    queryFn: () => getArticleCitations(articleId),
+    enabled: open,
+    staleTime: 60_000,
+  });
+  const spansByClaim = indexClaimSpans(
+    citations.isError ? [] : citations.data?.claims ?? [],
+  );
 
   if (!open) {
     return (
@@ -268,7 +265,14 @@ export function ClaimsPanel({ articleId, sources }: ClaimsPanelProps) {
             {data.claims.length > 0 ? (
               <div className="space-y-3">
                 {data.claims.map((claim) => (
-                  <ClaimCard key={claim.id} claim={claim} sources={sources} />
+                  <ClaimCard
+                    key={claim.id}
+                    claim={claim}
+                    sources={sources}
+                    spans={spansByClaim.get(claim.id) ?? []}
+                    citationsLoading={citations.isPending}
+                    citationsUnavailable={citations.isError}
+                  />
                 ))}
               </div>
             ) : (

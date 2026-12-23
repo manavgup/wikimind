@@ -11,6 +11,7 @@ import type {
   FacetResponse,
   GraphResponse,
   SearchResponse,
+  SourceSpanResponse,
   WikilinkMatch,
 } from "../types/api";
 
@@ -288,5 +289,29 @@ export function getArticleClaims(
 ): Promise<ArticleClaimsResponse> {
   return apiFetch<ArticleClaimsResponse>(
     `/api/wiki/articles/${encodeURIComponent(idOrSlug)}/claims`,
+  );
+}
+
+
+export interface ClaimCitationItem {
+  id: string;
+  text: string;
+  confidence_level: string;
+  confidence_score: number | null;
+  source_ids: string[];
+  source_spans: SourceSpanResponse[];
+}
+
+export interface ArticleCitationsResponse {
+  article_id: string;
+  article_title: string;
+  claims: ClaimCitationItem[];
+}
+
+export function getArticleCitations(
+  idOrSlug: string,
+): Promise<ArticleCitationsResponse> {
+  return apiFetch<ArticleCitationsResponse>(
+    `/api/wiki/articles/${encodeURIComponent(idOrSlug)}/citations`,
   );
 }

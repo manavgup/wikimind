@@ -236,6 +236,7 @@ class TestCitationService:
             locator={"page": 5, "rect": [10, 50, 300, 70]},
             text=span_2_text,
             fingerprint=_fingerprint(span_2_text),
+            stale=True,
         )
         db_session.add_all([span_1, span_2])
         await db_session.flush()
@@ -282,6 +283,7 @@ class TestCitationService:
         assert claim_resp.confidence_level == "sourced"
         assert len(claim_resp.source_spans) == 2
         assert {s.id for s in claim_resp.source_spans} == {span_1_id, span_2_id}
+        assert {s.id: s.stale for s in claim_resp.source_spans} == {span_1_id: False, span_2_id: True}
 
     @pytest.mark.asyncio
     async def test_resolve_by_slug(self, db_session: AsyncSession) -> None:

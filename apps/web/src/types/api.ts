@@ -108,6 +108,7 @@ export interface SourceSpanResponse {
   locator: Record<string, unknown>;
   text: string;
   fingerprint: string;
+  stale?: boolean;
   created_at: string;
 }
 
