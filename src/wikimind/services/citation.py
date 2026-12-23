@@ -112,6 +112,7 @@ class CitationService:
                     locator=span.locator,
                     text=span.text,
                     fingerprint=span.fingerprint,
+                    stale=span.stale,
                     created_at=span.created_at,
                 )
                 for sid in span_ids
