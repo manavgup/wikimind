@@ -23,11 +23,9 @@ const API_PREFIXES = [
 
 export default defineConfig({
   plugins: [react()],
-  // Relative base so the built index.html works under both `http://` (Vite
-  // dev server) and `file://` (Electron renderer loaded via loadFile).
-  // Without this, Vite emits absolute `/assets/...` paths that resolve to
-  // the filesystem root under file:// and the page loads blank.
-  base: "./",
+  // The gateway serves both the hosted and desktop renderer at its root.
+  // Root-relative assets also work after refreshing a nested SPA route.
+  base: "/",
   server: {
     port: 5173,
     strictPort: false,

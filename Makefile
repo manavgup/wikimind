@@ -313,7 +313,7 @@ desktop: ## Launch the Electron shell for local dev (requires apps/web/dist + .v
 .PHONY: desktop-verify
 desktop-verify: ## Run desktop typecheck + build (auto-installs deps if needed)
 	@cd apps/desktop && [ -d node_modules ] || npm install
-	cd apps/desktop && npm run typecheck && npm run build
+	cd apps/desktop && npm run typecheck && npm run build && npm test
 
 ##@ 🌐 BROWSER EXTENSION
 
