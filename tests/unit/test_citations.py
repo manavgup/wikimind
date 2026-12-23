@@ -533,9 +533,24 @@ class TestPersistClaimsWithSpanValidation:
         db_session.add(span)
         await db_session.flush()
 
-        # Create compiler with valid spans loaded
+        # A stale compiler instance must never accept spans for another source.
+        unrelated_source = Source(user_id=TEST_USER_ID, source_type="text", title="Other")
+        db_session.add(unrelated_source)
+        await db_session.flush()
+        unrelated_span = SourceSpan(
+            id=_uid(),
+            source_id=unrelated_source.id,
+            user_id=TEST_USER_ID,
+            locator_kind=LocatorKind.TEXT_BYTE_RANGE,
+            locator={"start": 0, "end": 5},
+            text="Other",
+            fingerprint=_fingerprint("Other"),
+        )
+        db_session.add(unrelated_span)
+        await db_session.flush()
+
         c = _make_compiler()
-        c._source_spans = [span]
+        c._source_spans = [span, unrelated_span]
 
         result = CompilationResult(
             title="T",
@@ -544,7 +559,7 @@ class TestPersistClaimsWithSpanValidation:
                 CompiledClaimDTO(
                     claim="Claim one",
                     confidence=ConfidenceLevel.SOURCED,
-                    source_span_ids=[span_id],
+                    source_span_ids=[span_id, unrelated_span.id, span_id],
                 ),
             ],
             concepts=[],

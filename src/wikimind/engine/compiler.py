@@ -905,22 +905,33 @@ class Compiler(BaseCompiler):
         categorical confidence label and the number of backing sources
         (issue #465).
 
+        The compiler processes a single source, so only that source can
+        contribute to a claim's source count. The LLM cannot add other
+        sources or count the same source more than once.
+
         Source span IDs returned by the LLM are validated against the actual
-        spans loaded during compilation. Invalid span IDs are silently
-        dropped to prevent hallucinated citations (issue #450 Phase 2).
+        spans loaded for that source and user (issue #450 Phase 2).
         """
-        # Build set of valid span IDs for validation.
-        valid_span_ids = {s.id for s in self._source_spans}
+        valid_span_ids = {s.id for s in self._source_spans if s.source_id == source.id and s.user_id == self.user_id}
 
         for dto in result.key_claims:
-            claim_source_ids = dto.source_ids or [source.id]
+            # The input source is the authoritative provenance, even if the
+            # LLM omitted its ID or returned unrecognized/duplicate IDs.
+            claim_source_ids = [source.id]
+            rejected_source_ids = set(dto.source_ids or []) - {source.id}
+            if rejected_source_ids:
+                log.warning(
+                    "Rejected invalid source IDs from LLM",
+                    article_id=article_id,
+                    rejected_count=len(rejected_source_ids),
+                )
             confidence_level = dto.confidence.value if hasattr(dto.confidence, "value") else str(dto.confidence)
 
-            # Validate span IDs: keep only those that exist in the source.
+            # Validate source span IDs and retain each anchor just once.
             raw_span_ids = dto.source_span_ids or []
-            validated_span_ids = [sid for sid in raw_span_ids if sid in valid_span_ids]
-            if len(validated_span_ids) < len(raw_span_ids):
-                rejected = set(raw_span_ids) - set(validated_span_ids)
+            validated_span_ids = list(dict.fromkeys(sid for sid in raw_span_ids if sid in valid_span_ids))
+            rejected = set(raw_span_ids) - valid_span_ids
+            if rejected:
                 log.warning(
                     "Rejected invalid span IDs from LLM",
                     article_id=article_id,
