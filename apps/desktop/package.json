@@ -7,6 +7,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
+    "test": "node --test tests/daemon.test.js",
     "dev": "tsc && electron dist/main.js",
     "package": "tsc && electron-builder"
   },

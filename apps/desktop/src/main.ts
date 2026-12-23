@@ -4,7 +4,7 @@
  * Responsibilities:
  *  1. Spawn the local FastAPI daemon (uvicorn) as a child process on :7842.
  *  2. Wait for the daemon's /health endpoint to become reachable.
- *  3. Open a BrowserWindow loading the React renderer from `apps/web/dist`.
+ *  3. Open a BrowserWindow loading the React renderer from the local gateway.
  *  4. Cleanly terminate the daemon when the app quits.
  *
  * This is a deliberately minimal shell — no PyInstaller bundle, no
@@ -15,7 +15,7 @@
 import { app, BrowserWindow } from "electron";
 import { ChildProcess } from "node:child_process";
 
-import { shutdownDaemon, spawnDaemon, waitForDaemon } from "./daemon";
+import { DAEMON_ORIGIN, ensureDaemonPortAvailable, shutdownDaemon, spawnDaemon, waitForDaemon } from "./daemon";
 import { findRendererIndex, findRepoRoot, findVenvPython } from "./paths";
 
 let daemon: ChildProcess | null = null;
@@ -30,9 +30,14 @@ async function startApp(): Promise<void> {
   // Validate every external resource BEFORE spawning the daemon, so a
   // missing renderer can't leave us with an orphaned Python process.
   const python = findVenvPython(repoRoot);
-  const renderer = findRendererIndex(repoRoot);
+  findRendererIndex(repoRoot);
+  await ensureDaemonPortAvailable();
 
   daemon = spawnDaemon(python, repoRoot);
+  daemon.once("error", (error) => {
+    console.error("Failed to spawn WikiMind daemon:", error);
+    app.quit();
+  });
   daemon.once("exit", (code, signal) => {
     if (!isQuitting) {
       console.error(`WikiMind daemon exited unexpectedly: code=${code} signal=${signal}`);
@@ -40,7 +45,7 @@ async function startApp(): Promise<void> {
     }
   });
 
-  await waitForDaemon();
+  await waitForDaemon(daemon);
 
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -52,7 +57,9 @@ async function startApp(): Promise<void> {
     },
   });
 
-  await mainWindow.loadFile(renderer);
+  // The renderer's API client and WebSocket derive their origin from the
+  // page URL. A file:// page has no valid HTTP origin.
+  await mainWindow.loadURL(DAEMON_ORIGIN);
 
   mainWindow.on("closed", () => {
     mainWindow = null;

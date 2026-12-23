@@ -407,14 +407,16 @@ async def health_check():
 # Frontend static files — MUST be last (catch-all "/" mount)
 # ---------------------------------------------------------------------------
 # Serve built frontend in production (Docker image copies dist to /app/static/).
-# In dev, Vite on :5173 serves the frontend — this dir won't exist.
+# The local desktop shell uses the checkout frontend build at apps/web/dist.
+# Without a build, developers can use the Vite server on :5173.
 #
 # StaticFiles(html=True) serves index.html for "/" but NOT for SPA routes
 # like /inbox, /wiki, /ask. The catch-all route below handles those by
 # returning index.html for any path that doesn't match a static file.
 _static_dir: Path | None = None
-for _candidate in [Path("/app/static"), Path(__file__).resolve().parent.parent.parent / "static"]:
-    if _candidate.is_dir():
+_repo_root = Path(__file__).resolve().parent.parent.parent
+for _candidate in [Path("/app/static"), _repo_root / "static", _repo_root / "apps" / "web" / "dist"]:
+    if (_candidate / "index.html").is_file() and (_candidate / "assets").is_dir():
         _static_dir = _candidate
         app.mount("/assets", StaticFiles(directory=str(_candidate / "assets")), name="assets")
         break
