@@ -107,6 +107,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen \
     && uv pip install gunicorn
 
+# The production environment is fully installed by uv; system pip is a
+# build-only tool. Remove the unused installer from the runtime image.
+# Keep pip available in the base/dev stages and keep installed metadata intact.
+RUN python -m pip uninstall -y pip
+
 # Alembic migrations for Postgres deployments
 COPY alembic.ini ./
 COPY alembic ./alembic
