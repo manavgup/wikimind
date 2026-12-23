@@ -20,6 +20,7 @@ from wikimind.models import (
     Article,
     Backlink,
     CompilationResult,
+    CompiledClaim,
     CompiledClaimDTO,
     CompletionResponse,
     Concept,
@@ -334,6 +335,39 @@ async def test_save_article_stores_valid_json_in_concept_ids(db_session, tmp_pat
 
     parsed_sources = json.loads(article.source_ids)
     assert parsed_sources == [source.id]
+
+
+async def test_save_article_validates_claim_source_ids(db_session, tmp_path) -> None:
+    """Only the actual compilation source should count toward each claim's confidence."""
+    compiler = _compiler_for(tmp_path)
+    source = await _make_source(db_session)
+    unrelated_source = await _make_source(db_session)
+    fabricated_id = str(uuid.uuid4())
+    result = _result(
+        claims=[
+            CompiledClaimDTO(claim="Omitted", confidence=ConfidenceLevel.SOURCED),
+            CompiledClaimDTO(claim="Valid", confidence=ConfidenceLevel.SOURCED, source_ids=[source.id]),
+            CompiledClaimDTO(claim="Duplicate", confidence=ConfidenceLevel.SOURCED, source_ids=[source.id] * 3),
+            CompiledClaimDTO(
+                claim="Invalid only",
+                confidence=ConfidenceLevel.SOURCED,
+                source_ids=[fabricated_id, unrelated_source.id, fabricated_id],
+            ),
+            CompiledClaimDTO(
+                claim="Mixed",
+                confidence=ConfidenceLevel.SOURCED,
+                source_ids=[source.id, unrelated_source.id, fabricated_id, source.id],
+            ),
+        ]
+    )
+    article = await compiler.save_article(result, source, db_session)
+    claims = (await db_session.exec(select(CompiledClaim).where(CompiledClaim.article_id == article.id))).all()
+
+    assert len(claims) == 5
+    for claim in claims:
+        assert json.loads(claim.source_ids) == [source.id]
+        assert claim.confidence_score == pytest.approx(0.85)
+    assert article.confidence_score == pytest.approx(0.85)
 
 
 async def test_replace_article_stores_valid_json_in_concept_ids(db_session, tmp_path) -> None:
