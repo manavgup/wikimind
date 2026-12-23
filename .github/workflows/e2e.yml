@@ -37,7 +37,7 @@ jobs:
   e2e:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Playwright Ask loop
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright 1.59.1 does not support Ubuntu 26.04 yet.
     timeout-minutes: 20
     permissions:
       contents: read
