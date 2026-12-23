@@ -260,6 +260,8 @@ update-secrets-baseline: ## Update detect-secrets baseline (keeps line numbers i
 
 .PHONY: verify
 verify: update-secrets-baseline export-openapi check-docs check-doc-sync check-layers lint format-check typecheck pyright docstyle coverage-check desktop-verify extension-verify ## Run the required full-verify suite (Python + desktop + extension + doc-sync)
+	# This suite uses mocked external services; keep it separate from coverage-check.
+	$(BIN)/pytest tests/e2e/test_ingest_compile_read.py -q
 
 .PHONY: coverage-ci
 coverage-ci: ## Run backend CI tests with terminal, HTML, and XML coverage outputs
