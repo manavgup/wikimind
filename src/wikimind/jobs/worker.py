@@ -336,6 +336,13 @@ async def compile_source(
         source = await session.get(Source, source_id)
         if not source:
             log.error("Source disappeared after claim", source_id=source_id)
+            job = await session.get(Job, job_id)
+            if job is not None and job.status == JobStatus.RUNNING:
+                job.status = JobStatus.FAILED
+                job.completed_at = utcnow_naive()
+                job.error = "Source disappeared after compilation claim"
+                session.add(job)
+                await session.commit()
             return
         source.__dict__["_compile_job_id"] = job_id
 

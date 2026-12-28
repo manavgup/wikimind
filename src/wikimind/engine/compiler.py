@@ -728,6 +728,21 @@ class Compiler(BaseCompiler):
 
         await self._refresh_confidence_score(article, session)
 
+        lease_id = getattr(source, "_compile_job_id", None)
+        if lease_id:
+            lease = (
+                await session.exec(
+                    select(Job).where(
+                        Job.id == lease_id,
+                        Job.source_id == source.id,
+                        Job.status == JobStatus.RUNNING,
+                    )
+                )
+            ).one_or_none()
+            if lease is None:
+                msg = f"stale compile job before commit: {lease_id}"
+                raise RuntimeError(msg)
+
         source.status = IngestStatus.COMPILED
         source.compiled_at = utcnow_naive()
         session.add(source)
@@ -738,7 +753,7 @@ class Compiler(BaseCompiler):
         if old_relative is not None and old_relative != relative_path:
             try:
                 await wiki_storage.delete(old_relative)
-            except OSError:
+            except (OSError, ValueError):
                 log.warning("old article file cleanup failed", article_id=article.id)
 
         await self._post_save_side_effects(article, result, source, session)
