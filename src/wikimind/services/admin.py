@@ -264,7 +264,7 @@ class AdminService:
         await session.commit()
 
         bg = get_background_compiler()
-        job_id = await bg.schedule_compile(source_id=source_id, user_id=user_id)
+        job_id = await bg.schedule_compile(source_id=source_id, user_id=user_id, force=True)
         log.info("retry stuck source", source_id=source_id, user_id=user_id)
         return AdminActionResult(action="retry_stuck", status="scheduled", job_id=job_id)
 

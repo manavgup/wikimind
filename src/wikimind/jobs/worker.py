@@ -15,12 +15,13 @@ UTF-8 text — it never re-parses HTML, PDFs, or transcripts.
 
 from __future__ import annotations
 
-from typing import ClassVar
+from datetime import timedelta
+from typing import Any, ClassVar, cast
 
 import structlog
 from arq import cron
 from arq.connections import RedisSettings
-from sqlalchemy import distinct
+from sqlalchemy import desc, distinct, text
 from sqlmodel import select
 
 from wikimind._datetime import utcnow_naive
@@ -33,6 +34,7 @@ from wikimind.api.routes.ws import (
 )
 from wikimind.config import get_settings
 from wikimind.database import get_session_factory
+from wikimind.db_compat import is_postgres, is_sqlite
 from wikimind.engine.compiler import Compiler
 from wikimind.engine.concept_compiler import ConceptCompiler
 from wikimind.engine.linter.runner import run_lint  # CodeQL[cyclic-import]
@@ -55,6 +57,67 @@ from wikimind.services.embedding import _SEARCH_AVAILABLE
 from wikimind.storage import get_raw_storage, get_wiki_storage
 
 log = structlog.get_logger()
+
+
+async def _claim_compile_job(
+    source_id: str,
+    user_id: str,
+    *,
+    force: bool,
+) -> tuple[str, str] | None:
+    """Atomically claim one source for compilation.
+
+    The short claim transaction serializes duplicate submissions, then
+    releases its database connection before any LLM work. Postgres uses a
+    transaction advisory lock; SQLite uses ``BEGIN IMMEDIATE`` so both
+    backends have a crash-safe claim without holding a row lock for minutes.
+    """
+    session_factory = get_session_factory()
+    settings = get_settings()
+    async with session_factory() as session:
+        if is_postgres(settings.database_url):
+            await session.exec(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"wikimind:compile:{user_id}:{source_id}"},
+            )
+        elif is_sqlite(settings.database_url):
+            await session.exec(text("BEGIN IMMEDIATE"))
+
+        source = await session.get(Source, source_id)
+        if not source or source.user_id != user_id:
+            return None
+        if not force and source.status == IngestStatus.COMPILED and source.compiled_at is not None:
+            return None
+
+        running = (
+            await session.exec(
+                select(Job)
+                .where(Job.source_id == source_id, Job.status == JobStatus.RUNNING)
+                .order_by(desc(cast("Any", Job.started_at)))
+            )
+        ).first()
+        if running is not None:
+            timeout = timedelta(seconds=settings.worker.job_timeout)
+            if running.started_at is None or utcnow_naive() - running.started_at <= timeout:
+                return None
+            running.status = JobStatus.FAILED
+            running.completed_at = utcnow_naive()
+            running.error = "Compilation worker lease expired; retrying"
+            session.add(running)
+
+        source.status = IngestStatus.PROCESSING
+        source.error_message = None
+        job = Job(
+            job_type=JobType.COMPILE_SOURCE,
+            status=JobStatus.RUNNING,
+            source_id=source_id,
+            user_id=user_id,
+            started_at=utcnow_naive(),
+        )
+        session.add(source)
+        session.add(job)
+        await session.commit()
+        return job.id, source_id
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +270,7 @@ async def _compile_direct(
         if not source_row:
             msg = "Source disappeared during compile"
             raise ValueError(msg)
+        source_row.__dict__["_compile_job_id"] = job_id
         article = await compiler.save_article(result, source_row, session)
 
     # Update job status with a short-lived session
@@ -240,6 +304,7 @@ async def compile_source(
     ctx,
     source_id: str,
     user_id: str,
+    force: bool = False,
     doc: NormalizedDocument | None = None,
 ):
     """Compile a raw source into a wiki article.
@@ -252,35 +317,34 @@ async def compile_source(
         doc: Pre-built NormalizedDocument from the ingest adapter. When
             provided, the worker skips re-reading and re-chunking the source
             file. ``None`` in the ARQ (Redis) path or for recompilation.
+        force: Explicitly recompile a completed source; automatic duplicate
+            submissions still remain single-flight.
     """
     log.info("compile_source started", source_id=source_id, user_id=user_id)
 
     session_factory = get_session_factory()
 
-    # --- Phase 1: Read source data + create job (short-lived session) ---
+    # --- Phase 1: atomically claim the source and create one job ---
+    claim = await _claim_compile_job(source_id, user_id, force=force)
+    if claim is None:
+        log.info("compile skipped (already compiled or active)", source_id=source_id)
+        return
+    job_id, _ = claim
+
+    # Read the source again after the claim transaction has committed.
     async with session_factory() as session:
         source = await session.get(Source, source_id)
         if not source:
-            log.error("Source not found", source_id=source_id)
+            log.error("Source disappeared after claim", source_id=source_id)
+            job = await session.get(Job, job_id)
+            if job is not None and job.status == JobStatus.RUNNING:
+                job.status = JobStatus.FAILED
+                job.completed_at = utcnow_naive()
+                job.error = "Source disappeared after compilation claim"
+                session.add(job)
+                await session.commit()
             return
-
-        # Reset source status so the frontend shows a spinner instead of
-        # the stale error from a previous failed attempt (issue #111).
-        source.status = IngestStatus.PROCESSING
-        source.error_message = None
-        session.add(source)
-
-        # Create job record
-        job = Job(
-            job_type=JobType.COMPILE_SOURCE,
-            status=JobStatus.RUNNING,
-            source_id=source_id,
-            user_id=user_id,
-            started_at=utcnow_naive(),
-        )
-        session.add(job)
-        await session.commit()
-        job_id = job.id
+        source.__dict__["_compile_job_id"] = job_id
 
     await emit_source_progress(source_id, "Reading source...", user_id=user_id)
 
@@ -293,6 +357,7 @@ async def compile_source(
                 if not source:
                     log.error("Source disappeared during compile", source_id=source_id)
                     return
+                source.__dict__["_compile_job_id"] = job_id
                 doc = await _build_normalized_doc(source)
 
         # --- Phase 3: LLM compilation (no session held open) ---
@@ -311,23 +376,24 @@ async def compile_source(
         # Record the failure with a short-lived session.
         try:
             async with session_factory() as err_session:
-                src = await err_session.get(Source, source_id)
-                if src:
-                    src.status = IngestStatus.FAILED
-                    src.error_message = str(e)
-
-                err_job = (
-                    await err_session.execute(
-                        select(Job).where(
-                            Job.source_id == source_id,
-                            Job.status == JobStatus.RUNNING,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if err_job:
+                err_job = await err_session.get(Job, job_id)
+                if err_job and err_job.status == JobStatus.RUNNING:
                     err_job.status = JobStatus.FAILED
                     err_job.completed_at = utcnow_naive()
                     err_job.error = str(e)
+                    src = await err_session.get(Source, source_id)
+                    newer = (
+                        await err_session.exec(
+                            select(Job).where(
+                                Job.source_id == source_id,
+                                Job.status == JobStatus.RUNNING,
+                                Job.id != job_id,
+                            )
+                        )
+                    ).first()
+                    if src and newer is None:
+                        src.status = IngestStatus.FAILED
+                        src.error_message = str(e)
 
                 await err_session.commit()
         except Exception:
@@ -337,6 +403,10 @@ async def compile_source(
             )
 
         await emit_compilation_failed(source_id, str(e), user_id=user_id)
+        # Let ARQ apply its configured retry policy. In-process callers use
+        # an empty context and keep the historical non-raising job contract.
+        if isinstance(ctx, dict) and "job_try" in ctx:
+            raise
 
 
 async def lint_wiki(_ctx, user_id: str):
