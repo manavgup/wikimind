@@ -64,7 +64,7 @@ class CompilerService:
             JobTriggerResponse with job_id and status.
         """
         bg = get_background_compiler()
-        job_id = await bg.schedule_compile(source_id, user_id=user_id)
+        job_id = await bg.schedule_compile(source_id, user_id=user_id, force=True)
         return JobTriggerResponse(job_id=job_id, status="queued")
 
     async def trigger_lint(self, user_id: str) -> JobTriggerResponse:

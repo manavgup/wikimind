@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import uuid
 from typing import TYPE_CHECKING
 
 import structlog
@@ -43,6 +44,8 @@ from wikimind.models import (
     Concept,
     ConfidenceLevel,
     IngestStatus,
+    Job,
+    JobStatus,
     NormalizedDocument,
     PageType,
     Provider,
@@ -575,6 +578,20 @@ class Compiler(BaseCompiler):
         session: AsyncSession,
     ) -> Article:
         """Persist a compiled article, replacing any prior same-provider build."""
+        lease_id = getattr(source, "_compile_job_id", None)
+        if lease_id:
+            lease = (
+                await session.exec(
+                    select(Job).where(
+                        Job.id == lease_id,
+                        Job.source_id == source.id,
+                        Job.status == JobStatus.RUNNING,
+                    )
+                )
+            ).one_or_none()
+            if lease is None:
+                msg = f"stale compile job: {lease_id}"
+                raise RuntimeError(msg)
         provider = self._last_provider_used
         existing = await self._find_article_for_source_and_provider(session, source.id, provider)
         return await self._upsert_article(result, source, session, provider, existing=existing)
@@ -663,11 +680,6 @@ class Compiler(BaseCompiler):
         relative_path = await self._write_article_file(result, source, slug, resolved, unresolved)
 
         if existing is not None:
-            # Delete old file only after new file is written successfully to
-            # avoid data loss if the write fails (issue #183).
-            if old_relative is not None and old_relative != relative_path:
-                await wiki_storage.delete(old_relative)
-
             self._apply_article_fields(existing, result, relative_path, source, provider)
             session.add(existing)
             article = existing
@@ -692,27 +704,18 @@ class Compiler(BaseCompiler):
             )
             session.add(article)
 
-        source.status = IngestStatus.COMPILED
-        source.compiled_at = utcnow_naive()
-        session.add(source)
-
-        await session.commit()
-        await session.refresh(article)
+        await session.flush()
 
         # Populate join tables
         session.add(ArticleSource(article_id=article.id, source_id=source.id))
         for concept_name in result.concepts:
             session.add(ArticleConcept(article_id=article.id, concept_name=concept_name))
-        await session.commit()
+        await session.flush()
 
         # Update full-text search index
         wiki_storage = get_wiki_storage(self.user_id)
-        try:
-            article_content = await wiki_storage.read(relative_path)
-        except OSError:
-            article_content = ""
+        article_content = await wiki_storage.read(relative_path)
         await fts_index_article(session, article.id, article.title, article_content)
-        await session.commit()
 
         await self._persist_resolved_backlinks(
             article.id,
@@ -724,6 +727,19 @@ class Compiler(BaseCompiler):
         await self._persist_claims(article.id, result, source, session)
 
         await self._refresh_confidence_score(article, session)
+
+        source.status = IngestStatus.COMPILED
+        source.compiled_at = utcnow_naive()
+        session.add(source)
+        await session.commit()
+
+        # A committed row points at the new file. A failed or ambiguous commit
+        # must leave both files in place, because either may still be referenced.
+        if old_relative is not None and old_relative != relative_path:
+            try:
+                await wiki_storage.delete(old_relative)
+            except OSError:
+                log.warning("old article file cleanup failed", article_id=article.id)
 
         await self._post_save_side_effects(article, result, source, session)
 
@@ -806,7 +822,7 @@ class Compiler(BaseCompiler):
         )
         session.add(event)
 
-        await session.commit()
+        await session.flush()
 
     async def _clear_article_relations(
         self,
@@ -890,7 +906,7 @@ class Compiler(BaseCompiler):
                 .on_conflict_do_nothing()
             )
             await session.execute(stmt)
-        await session.commit()
+        await session.flush()
 
     async def _persist_claims(
         self,
@@ -943,7 +959,7 @@ class Compiler(BaseCompiler):
                 source_span_ids=json.dumps(validated_span_ids),
             )
             session.add(claim)
-        await session.commit()
+        await session.flush()
 
     # _generate_unique_slug is inherited from BaseCompiler
 
@@ -962,7 +978,7 @@ class Compiler(BaseCompiler):
         """
         concept = result.concepts[0] if result.concepts else "general"
         concept_slug = slugify(concept)
-        relative_path = f"{concept_slug}/{slug}.md"
+        relative_path = f"{concept_slug}/{uuid.uuid4()}/{slug}.md"
 
         related_lines: list[str] = [f"- [{rb.candidate_text}](/wiki/{rb.target_id})" for rb in resolved]
         related_lines.extend(f"- [[{text}]]" for text in unresolved)

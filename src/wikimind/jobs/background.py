@@ -106,6 +106,8 @@ class BackgroundCompiler:
         source_id: str,
         user_id: str,
         doc: NormalizedDocument | None = None,
+        *,
+        force: bool = False,
     ) -> str:
         """Schedule a compilation job for the given source.
 
@@ -117,6 +119,8 @@ class BackgroundCompiler:
                 the source file. Not passed in the ARQ (Redis) path — the
                 worker reads clean_text from the Source table instead of
                 needing the in-memory document.
+            force: Run an explicit recompile even when the source is already
+                marked compiled. Active work remains single-flight.
 
         Returns:
             A placeholder job ID string.
@@ -124,10 +128,10 @@ class BackgroundCompiler:
         job_id = str(uuid.uuid4())
 
         if self.is_prod:
-            await self._enqueue_arq("compile_source", source_id, user_id)
+            await self._enqueue_arq("compile_source", source_id, user_id, force)
         else:
             asyncio.create_task(  # noqa: RUF006
-                self._run_compile_in_process(source_id, user_id, doc)
+                self._run_compile_in_process(source_id, user_id, doc, force=force)
             )
 
         log.info(
@@ -241,10 +245,11 @@ class BackgroundCompiler:
         source_id: str,
         user_id: str,
         doc: NormalizedDocument | None = None,
+        force: bool = False,
     ) -> None:
         """Run compile_source directly in the current event loop."""
         try:
-            await compile_source({}, source_id, user_id=user_id, doc=doc)
+            await compile_source({}, source_id, user_id=user_id, doc=doc, force=force)
         except Exception:  # Intentional broad catch — background task must not crash
             log.exception("in-process compilation failed", source_id=source_id)
 

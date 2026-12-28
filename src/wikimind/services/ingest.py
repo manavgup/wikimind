@@ -19,7 +19,7 @@ from wikimind.config import get_settings
 from wikimind.errors import IngestError, NotFoundError
 from wikimind.ingest.service import IngestService as IngestAdapter
 from wikimind.jobs.background import get_background_compiler
-from wikimind.models import DeleteConfirmation, NormalizedDocument, Source, SourceContentResponse
+from wikimind.models import DeleteConfirmation, IngestStatus, NormalizedDocument, Source, SourceContentResponse
 from wikimind.services.activity_log import append_log_entry
 from wikimind.storage import get_raw_storage
 
@@ -163,7 +163,7 @@ class IngestService:
             source: The Source returned by an adapter (new or dedup hit).
             doc: The NormalizedDocument already produced by the adapter.
         """
-        if source.compiled_at is not None:
+        if source.status == IngestStatus.COMPILED and source.compiled_at is not None:
             log.info(
                 "compile skipped (dedup hit, already compiled)",
                 source_id=source.id,
